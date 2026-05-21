@@ -1,0 +1,61 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+.env
+.env.*
+*.egg-info/
+
+# Runtime logs
+*.log
+*.tmp
+*.bak
+
+# Secrets / local configs
+.claude/
+.hermes/
+*.key
+*secret*
+*token*
+settings.json
+
+# Research platform runtime artifacts
+research_platform/workspace/**/*.json
+research_platform/workspace/**/*.jsonl
+research_platform/workspace/**/*.log
+research_platform/workspace/**/metrics.json
+research_platform/workspace/**/run_status.json
+research_platform/workspace/**/result_audit.json
+research_platform/workspace/**/loop_status.json
+research_platform/workspace/**/codegen_report.json
+research_platform/workspace/**/claude_stdout.log
+research_platform/workspace/**/claude_stderr.log
+research_platform/workspace/**/repair_prompt_*.md
+research_platform/workspace/**/claude_code_prompt.md
+
+# Keep workspace directory structure
+!research_platform/workspace/**/
+!research_platform/workspace/**/.gitkeep
+
+# AI-Scientist generated outputs
+ai-scientist-v2/results/
+ai-scientist-v2/logs/
+ai-scientist-v2/wandb/
+ai-scientist-v2/workspace/
+ai-scientist-v2/outputs/
+ai-scientist-v2/cache/
+ai-scientist-v2/.cache/
+
+# Models/checkpoints
+models/
+checkpoints/
+*.pt
+*.pth
+*.bin
+*.safetensors
+
+# OS
+.DS_Store
+Thumbs.db

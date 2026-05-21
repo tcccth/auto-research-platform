@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+.env
+.env.*
+*.egg-info/
+
+# Runtime workspace
+workspace/
+research_platform/workspace/
+experiment_runs/
+experiment_plans/
+idea_pool/
+experiment_memory/
+strategy_memory/
+strategic_reports/
+
+# Logs and generated artifacts
+*.log
+logs/
+metrics.json
+run_status.json
+result_audit.json
+loop_status.json
+codegen_report.json
+claude_stdout.log
+claude_stderr.log
+repair_prompt_*.md
+claude_code_prompt.md
+
+# Secrets / local configs
+.claude/
+.hermes/
+*.key
+*secret*
+*token*
+settings.json
+
+# Model/checkpoint/cache
+.cache/
+models/
+checkpoints/
+*.pt
+*.pth
+*.bin
+*.safetensors
+
+# OS
+.DS_Store
+Thumbs.db
