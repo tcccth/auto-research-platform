@@ -16,6 +16,7 @@ code_worker 不运行正式实验，不修改平台主目录，不判断实验�
 import ast
 import json
 import os
+import selectors
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,20 @@ from typing import Dict, Tuple
 
 WORKSPACE = Path.home() / "research_platform" / "workspace"
 RUNS_DIR = WORKSPACE / "experiment_runs"
+TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+try:
+    from memory_retriever import (
+        build_query_from_plan,
+        log_retrieval,
+        retrieve_context,
+    )
+except Exception:
+    build_query_from_plan = None
+    log_retrieval = None
+    retrieve_context = None
 
 CLAUDE_CODE_CMD = os.environ.get("CLAUDE_CODE_CMD", "claude")
 CLAUDE_CODE_ARGS = os.environ.get("CLAUDE_CODE_ARGS", "").split()
@@ -81,7 +96,7 @@ def _resolve_existing_dir(raw: str, prefix: str = "") -> Path:
 
 # ── Prompt generation ────────────────────────────────────────────────────────
 
-def _build_prompt(manifest: Dict, policy: Dict) -> str:
+def _build_prompt(manifest: Dict, policy: Dict, memory_context: str = "") -> str:
     """Translate run_manifest.json into a strict Claude Code task."""
     primitives_block = ""
     if manifest.get("intervention_primitives"):
@@ -119,6 +134,11 @@ Comparison target: {selection.get("comparison_target", "")}
     n_examples = proto.get("num_examples_per_condition", 100)
     aggregation = proto.get("aggregation", "")
     deps = manifest.get("dependencies", ["torch", "numpy"])
+    memory_section = (
+        f"\n## Retrieved Research Memory\n{memory_context}\n"
+        "\nUse these records to avoid known implementation, smoke-test, metric-schema, and audit failures. Do not copy irrelevant experiment details.\n"
+        if memory_context else ""
+    )
 
     return f"""# Experiment Code Generation Task
 
@@ -130,6 +150,7 @@ Comparison target: {selection.get("comparison_target", "")}
 - Do NOT modify `run_manifest.json`, `source_plan.json`, or any file outside `code/`.
 - Do NOT execute commands, tests, smoke tests, imports, training, or Python scripts. Only write the required files. The platform will run all checks afterward.
 - Keep total expected runtime under {policy['max_codegen_minutes'] * 6} minutes on CPU.
+{memory_section}
 
 ## Required Output Files
 Create ALL of these files in the current directory:
@@ -214,7 +235,18 @@ Use these packages only if needed:
 """
 
 
-def _build_repair_prompt(reason: str, stderr_tail: str, stdout_tail: str, metrics_text: str = "") -> str:
+def _build_repair_prompt(
+    reason: str,
+    stderr_tail: str,
+    stdout_tail: str,
+    metrics_text: str = "",
+    memory_context: str = "",
+) -> str:
+    memory_section = (
+        f"\n## Retrieved Similar Repair Memory\n{memory_context}\n"
+        "\nUse these records to avoid repeating previous repair mistakes and to preserve the platform metrics/audit contract.\n"
+        if memory_context else ""
+    )
     return f"""# Experiment Code Repair Task
 
 The generated experiment package failed during validation or execution.
@@ -236,6 +268,7 @@ The generated experiment package failed during validation or execution.
 ```json
 {metrics_text or "{}"}
 ```
+{memory_section}
 
 ## Hard Constraints
 - Work ONLY in the current directory.
@@ -250,6 +283,24 @@ The generated experiment package failed during validation or execution.
 - If the error is caused by PyTorch autograd, fix the training loop rather than using `retain_graph=True` as a workaround.
 - After repair, the platform will run `code_worker check --run-smoke` and `experiment_worker run`.
 """
+
+
+def _retrieve_memory_context(query: str, top_k: int, caller: str, source_path: Path = None) -> str:
+    if retrieve_context is None or log_retrieval is None:
+        print("⚠️  Memory retrieval unavailable: tools/memory_retriever.py could not be imported.")
+        return ""
+
+    context, scored = retrieve_context(WORKSPACE, query, top_k)
+    log_retrieval(
+        WORKSPACE,
+        caller,
+        query,
+        top_k,
+        scored,
+        source_path=str(source_path) if source_path else "",
+    )
+    print(f"🧠 Retrieved {len(scored)} memory records for {caller}.")
+    return context
 
 
 # ── Code package checks ──────────────────────────────────────────────────────
@@ -364,30 +415,60 @@ def _invoke_claude_code(prompt_path: Path, code_dir: Path, codegen_dir: Path, po
     print(f"   Working dir: {code_dir}")
     print(f"   Timeout: {policy.get('max_codegen_minutes', 10)} minutes")
 
+    stdout_chunks = []
+    stderr_chunks = []
+
     try:
-        result = subprocess.run(
+        proc = subprocess.Popen(
             cmd_str,
             cwd=str(code_dir),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_sec,
+            bufsize=1,
             shell=True,
         )
-        (codegen_dir / "claude_stdout.log").write_text(result.stdout, encoding="utf-8")
-        (codegen_dir / "claude_stderr.log").write_text(result.stderr, encoding="utf-8")
 
-        ok = result.returncode == 0
-        print(f"   {'✅' if ok else '❌'} Claude Code exit code: {result.returncode}")
-        if result.stdout:
-            print(f"   stdout (last 500):\n{result.stdout[-500:]}")
-        if result.stderr and not ok:
-            print(f"   stderr (last 500):\n{result.stderr[-500:]}")
+        sel = selectors.DefaultSelector()
+        if proc.stdout:
+            sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        if proc.stderr:
+            sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+
+        deadline = time.time() + timeout_sec
+        while sel.get_map():
+            if time.time() > deadline:
+                proc.kill()
+                proc.wait()
+                raise subprocess.TimeoutExpired(cmd_str, timeout_sec)
+
+            for key, _ in sel.select(timeout=0.2):
+                line = key.fileobj.readline()
+                if not line:
+                    sel.unregister(key.fileobj)
+                    continue
+
+                if key.data == "stdout":
+                    stdout_chunks.append(line)
+                    print(line, end="", flush=True)
+                else:
+                    stderr_chunks.append(line)
+                    print(line, end="", file=sys.stderr, flush=True)
+
+        return_code = proc.wait()
+        stdout_text = "".join(stdout_chunks)
+        stderr_text = "".join(stderr_chunks)
+        (codegen_dir / "claude_stdout.log").write_text(stdout_text, encoding="utf-8")
+        (codegen_dir / "claude_stderr.log").write_text(stderr_text, encoding="utf-8")
+
+        ok = return_code == 0
+        print(f"   {'✅' if ok else '❌'} Claude Code exit code: {return_code}")
         return ok
 
     except subprocess.TimeoutExpired:
         print(f"   ❌ Claude Code timed out after {policy.get('max_codegen_minutes', 10)} minutes.")
-        (codegen_dir / "claude_stdout.log").write_text("TIMEOUT", encoding="utf-8")
-        (codegen_dir / "claude_stderr.log").write_text("TIMEOUT", encoding="utf-8")
+        (codegen_dir / "claude_stdout.log").write_text("".join(stdout_chunks), encoding="utf-8")
+        (codegen_dir / "claude_stderr.log").write_text("".join(stderr_chunks) + "\nTIMEOUT", encoding="utf-8")
         return False
     except Exception as e:
         print(f"   ❌ Claude Code invocation failed: {e}")
@@ -396,7 +477,12 @@ def _invoke_claude_code(prompt_path: Path, code_dir: Path, codegen_dir: Path, po
 
 # ── Commands ─────────────────────────────────────────────────────────────────
 
-def cmd_prepare(dryrun_dir: Path, invoke_claude: bool = False) -> Path:
+def cmd_prepare(
+    dryrun_dir: Path,
+    invoke_claude: bool = False,
+    use_memory: bool = False,
+    memory_top_k: int = 5,
+) -> Path:
     manifest_path = dryrun_dir / "run_manifest.json"
     if not manifest_path.exists():
         print(f"❌ run_manifest.json not found in {dryrun_dir}")
@@ -420,7 +506,21 @@ def cmd_prepare(dryrun_dir: Path, invoke_claude: bool = False) -> Path:
     shutil.copy2(dryrun_dir / "source_plan.json", run_dir / "source_plan.json")
 
     policy = DEFAULT_POLICY.copy()
-    prompt = _build_prompt(manifest, policy)
+    source_plan_path = dryrun_dir / "source_plan.json"
+    memory_context = ""
+    if use_memory:
+        if build_query_from_plan is None:
+            print("⚠️  Memory retrieval unavailable: build_query_from_plan could not be imported.")
+        else:
+            query = build_query_from_plan(source_plan_path)
+            memory_context = _retrieve_memory_context(
+                query=query,
+                top_k=memory_top_k,
+                caller="code_worker_codegen",
+                source_path=source_plan_path,
+            )
+
+    prompt = _build_prompt(manifest, policy, memory_context=memory_context)
     prompt_path = codegen_dir / "claude_code_prompt.md"
     prompt_path.write_text(prompt, encoding="utf-8")
 
@@ -433,6 +533,10 @@ def cmd_prepare(dryrun_dir: Path, invoke_claude: bool = False) -> Path:
         "prepared_at": datetime.now().isoformat(timespec="seconds"),
         "invoke_cmd": f"{CLAUDE_CODE_CMD} {' '.join(CLAUDE_CODE_ARGS)}".strip(),
         "repair_attempts": 0,
+        "memory": {
+            "enabled": use_memory,
+            "top_k": memory_top_k,
+        },
     }
     (codegen_dir / "codegen_report.json").write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -490,7 +594,13 @@ def cmd_check(run_dir: Path, run_smoke: bool = False) -> Dict:
     return report
 
 
-def cmd_repair(run_dir: Path, reason: str, invoke_claude: bool = True) -> Dict:
+def cmd_repair(
+    run_dir: Path,
+    reason: str,
+    invoke_claude: bool = True,
+    use_memory: bool = False,
+    memory_top_k: int = 5,
+) -> Dict:
     """Generate repair prompt and optionally invoke Claude Code."""
     codegen_dir = run_dir / "codegen"
     code_dir = run_dir / "code"
@@ -515,7 +625,29 @@ def cmd_repair(run_dir: Path, reason: str, invoke_claude: bool = True) -> Dict:
     metrics_path = code_dir / "metrics.json"
     metrics_text = metrics_path.read_text(encoding="utf-8", errors="ignore")[:3000] if metrics_path.exists() else ""
 
-    prompt = _build_repair_prompt(reason, stderr_tail, stdout_tail, metrics_text)
+    memory_context = ""
+    if use_memory:
+        query = "\n".join([
+            "repair codegen smoke runtime error previous fix",
+            reason,
+            stderr_tail,
+            stdout_tail,
+            metrics_text,
+        ])
+        memory_context = _retrieve_memory_context(
+            query=query,
+            top_k=memory_top_k,
+            caller="code_worker_repair",
+            source_path=run_dir,
+        )
+
+    prompt = _build_repair_prompt(
+        reason,
+        stderr_tail,
+        stdout_tail,
+        metrics_text,
+        memory_context=memory_context,
+    )
     attempt = current_attempts + 1
     prompt_path = codegen_dir / f"repair_prompt_{attempt}.md"
     prompt_path.write_text(prompt, encoding="utf-8")
@@ -543,6 +675,10 @@ def cmd_repair(run_dir: Path, reason: str, invoke_claude: bool = True) -> Dict:
         "repair_prompt": str(prompt_path),
         "repaired_at": repaired_at,
         "next_step": "code_worker check --run-smoke",
+        "memory": {
+            "enabled": use_memory,
+            "top_k": memory_top_k,
+        },
     }
 
     report_data["repair_attempts"] = attempt
@@ -596,6 +732,10 @@ if __name__ == "__main__":
     p = sub.add_parser("prepare", help="Generate run dir and prompt from dryrun")
     p.add_argument("--dryrun-dir", required=True)
     p.add_argument("--invoke-claude", action="store_true")
+    p.add_argument("--use-memory", action="store_true",
+                   help="Inject retrieved memory into the codegen prompt")
+    p.add_argument("--memory-top-k", type=int, default=5,
+                   help="Number of memory records to retrieve when --use-memory is enabled")
 
     c = sub.add_parser("check", help="Validate generated code package")
     c.add_argument("--run-dir", required=True)
@@ -605,6 +745,10 @@ if __name__ == "__main__":
     r.add_argument("--run-dir", required=True)
     r.add_argument("--reason", required=True)
     r.add_argument("--no-invoke-claude", action="store_true", help="Only generate repair prompt")
+    r.add_argument("--use-memory", action="store_true",
+                   help="Inject retrieved memory into the repair prompt")
+    r.add_argument("--memory-top-k", type=int, default=5,
+                   help="Number of memory records to retrieve when --use-memory is enabled")
 
     sub.add_parser("list", help="List all run directories and status")
 
@@ -615,7 +759,12 @@ if __name__ == "__main__":
         if not dryrun_dir.exists():
             print(f"❌ Dryrun directory not found: {args.dryrun_dir}")
             sys.exit(1)
-        cmd_prepare(dryrun_dir, invoke_claude=args.invoke_claude)
+        cmd_prepare(
+            dryrun_dir,
+            invoke_claude=args.invoke_claude,
+            use_memory=getattr(args, "use_memory", False),
+            memory_top_k=getattr(args, "memory_top_k", 5),
+        )
 
     elif args.command == "check":
         run_dir = _resolve_existing_dir(args.run_dir, prefix="run_")
@@ -629,7 +778,13 @@ if __name__ == "__main__":
         if not run_dir.exists():
             print(f"❌ Run directory not found: {args.run_dir}")
             sys.exit(1)
-        cmd_repair(run_dir, reason=args.reason, invoke_claude=not args.no_invoke_claude)
+        cmd_repair(
+            run_dir,
+            reason=args.reason,
+            invoke_claude=not args.no_invoke_claude,
+            use_memory=getattr(args, "use_memory", False),
+            memory_top_k=getattr(args, "memory_top_k", 5),
+        )
 
     elif args.command == "list":
         cmd_list()

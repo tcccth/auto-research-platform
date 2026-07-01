@@ -20,6 +20,21 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from openai import OpenAI
 
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+try:
+    from memory_retriever import (
+        build_query_from_idea,
+        log_retrieval,
+        retrieve_context,
+    )
+except Exception:
+    build_query_from_idea = None
+    log_retrieval = None
+    retrieve_context = None
+
 WORKSPACE    = Path.home() / "research_platform" / "workspace"
 POOL_DIR     = WORKSPACE / "idea_pool"
 PLANS_DIR    = WORKSPACE / "experiment_plans"
@@ -70,7 +85,26 @@ def _load_template_context() -> str:
 
 # ── 核心：计划生成 ────────────────────────────────────────────────────────────
 
-def _generate_plan(idea: Dict, model: str) -> Dict:
+def _memory_context_for_idea(idea: Dict, top_k: int) -> str:
+    if retrieve_context is None or log_retrieval is None:
+        print("  ⚠️  Memory retrieval unavailable: tools/memory_retriever.py could not be imported.")
+        return ""
+
+    query = " ".join(str(v) for v in [
+        idea.get("Title", ""),
+        idea.get("Name", ""),
+        idea.get("Short Hypothesis", ""),
+        idea.get("Abstract", ""),
+        idea.get("Experiments", ""),
+        idea.get("Risk Factors and Limitations", ""),
+    ] if v)
+    context, scored = retrieve_context(WORKSPACE, query, top_k)
+    log_retrieval(WORKSPACE, "experiment_planner", query, top_k, scored)
+    print(f"  🧠 Retrieved {len(scored)} memory records for planner context.")
+    return context
+
+
+def _generate_plan(idea: Dict, model: str, memory_context: str = "") -> Dict:
     """
     把一个 selected idea 转成 12 字段最小实验规格。
     强制约束：最小任务，玩具数据集，不做完整训练。
@@ -88,6 +122,11 @@ def _generate_plan(idea: Dict, model: str) -> Dict:
         f"\n## Available Experiment Templates\n{template_context}\n"
         if template_context else ""
     )
+    memory_section = (
+        f"\n## Retrieved Research Memory\n{memory_context}\n"
+        "\nUse these records as non-binding prior experience. Prefer constraints and empirical lessons that apply to this idea, but do not copy irrelevant details.\n"
+        if memory_context else ""
+    )
 
     prompt = f"""You are a careful experimental design assistant.
 Convert this research idea into the SMALLEST possible verifiable experiment.
@@ -99,6 +138,7 @@ Abstract: {abstract[:800]}
 Proposed Experiments: {str(exps)[:600]}
 Risks: {str(risks)[:400]}
 {template_section}
+{memory_section}
 ## Constraints (STRICTLY FOLLOW THESE)
 - Design the MINIMAL experiment, not the full paper experiment.
 - Prefer: toy tasks, synthetic data, small subsets, frozen pretrained models.
@@ -221,7 +261,7 @@ Set needs_revision=true if the plan technically passes but has a serious weaknes
     "primitives_defined":  {{"pass": true, "note": "..."}},
     "runtime_realistic":   {{"pass": true, "note": "..."}},
     "evaluation_protocol_clear": {{"pass": true, "note": "..."}},
-    "selection_protocol_clear": {"pass": true, "note": "..."}
+    "selection_protocol_clear": {{"pass": true, "note": "..."}}
   }},
   "overall_pass": true,
   "needs_revision": false,
@@ -370,6 +410,8 @@ def run_planner(
     verifier_model: str = DEFAULT_VERIFIER_MODEL,
     force_replan: bool = False,
     max_revisions: int = 2,
+    use_memory: bool = False,
+    memory_top_k: int = 5,
 ) -> List[Dict]:
     """
     从 selected.jsonl 取 top_n 个 idea，生成、验证、必要时修订实验计划。
@@ -403,7 +445,8 @@ def run_planner(
         # ── Step 1: 生成初版计划 ─────────────────────────────────────────────
         print(f"  🔧 Generating plan ({planner_model})...")
         try:
-            plan = _generate_plan(idea, planner_model)
+            memory_context = _memory_context_for_idea(idea, memory_top_k) if use_memory else ""
+            plan = _generate_plan(idea, planner_model, memory_context=memory_context)
         except Exception as e:
             print(f"  ❌ Plan generation failed: {e}")
             continue
@@ -575,6 +618,10 @@ if __name__ == "__main__":
         default=2,
         help="Maximum planner revision rounds after verifier feedback."
     )
+    p_plan.add_argument("--use-memory", action="store_true",
+                        help="Inject retrieved experiment memory into planner prompt")
+    p_plan.add_argument("--memory-top-k", type=int, default=5,
+                        help="Number of memory records to retrieve when --use-memory is enabled")
 
     # list
     p_list = subparsers.add_parser("list", help="List existing plans")
@@ -591,6 +638,8 @@ if __name__ == "__main__":
             verifier_model=getattr(args, "verifier_model", DEFAULT_VERIFIER_MODEL),
             force_replan=getattr(args, "force_replan", False),
             max_revisions=getattr(args, "max_revisions", 2),
+            use_memory=getattr(args, "use_memory", False),
+            memory_top_k=getattr(args, "memory_top_k", 5),
         )
     elif args.command == "list":
         list_plans(args.status)

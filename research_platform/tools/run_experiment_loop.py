@@ -24,6 +24,7 @@ Expected project layout:
 
 import argparse
 import json
+import selectors
 import shutil
 import subprocess
 import sys
@@ -129,38 +130,65 @@ def run_cmd(label: str, cmd: List[str], cwd: Path = ROOT, timeout: Optional[int]
     print(f"\n▶️  {label}")
     print(f"   {command_text(cmd)}")
     t0 = time.time()
+    stdout_chunks: List[str] = []
+    stderr_chunks: List[str] = []
     try:
-        proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
-        elapsed = round(time.time() - t0, 2)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+        sel = selectors.DefaultSelector()
         if proc.stdout:
-            print(proc.stdout, end="" if proc.stdout.endswith("\n") else "\n")
+            sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
         if proc.stderr:
-            print(proc.stderr, end="" if proc.stderr.endswith("\n") else "\n")
-        ok = proc.returncode == 0
-        print(f"   {'✅' if ok else '❌'} {label} exit={proc.returncode} runtime={elapsed}s")
+            sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+
+        deadline = time.time() + timeout if timeout is not None else None
+        while sel.get_map():
+            if deadline is not None and time.time() > deadline:
+                proc.kill()
+                proc.wait()
+                raise subprocess.TimeoutExpired(cmd, timeout)
+
+            for key, _ in sel.select(timeout=0.2):
+                line = key.fileobj.readline()
+                if not line:
+                    sel.unregister(key.fileobj)
+                    continue
+
+                if key.data == "stdout":
+                    stdout_chunks.append(line)
+                    print(line, end="", flush=True)
+                else:
+                    stderr_chunks.append(line)
+                    print(line, end="", file=sys.stderr, flush=True)
+
+        return_code = proc.wait()
+        elapsed = round(time.time() - t0, 2)
+        stdout = "".join(stdout_chunks)
+        stderr = "".join(stderr_chunks)
+        ok = return_code == 0
+        print(f"   {'✅' if ok else '❌'} {label} exit={return_code} runtime={elapsed}s")
         return {
             "label": label,
             "cmd": cmd,
-            "exit_code": proc.returncode,
+            "exit_code": return_code,
             "ok": ok,
             "runtime_seconds": elapsed,
-            "stdout_tail": proc.stdout[-4000:],
-            "stderr_tail": proc.stderr[-4000:],
-            "provider_error": classify_provider_error(proc.stdout + "\n" + proc.stderr),
+            "stdout_tail": stdout[-4000:],
+            "stderr_tail": stderr[-4000:],
+            "provider_error": (not ok) and classify_provider_error(stdout + "\n" + stderr),
             "timed_out": False,
         }
     except subprocess.TimeoutExpired as e:
         elapsed = round(time.time() - t0, 2)
-        stdout = e.stdout or ""
-        stderr = e.stderr or ""
-        if isinstance(stdout, bytes):
-            stdout = stdout.decode("utf-8", errors="ignore")
-        if isinstance(stderr, bytes):
-            stderr = stderr.decode("utf-8", errors="ignore")
-        if stdout:
-            print(stdout, end="" if stdout.endswith("\n") else "\n")
-        if stderr:
-            print(stderr, end="" if stderr.endswith("\n") else "\n")
+        stdout = "".join(stdout_chunks)
+        stderr = "".join(stderr_chunks)
         print(f"   ❌ {label} timed out after {elapsed}s")
         return {
             "label": label,
